@@ -4,31 +4,9 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import BottomNavbar from "@/app/(user)/components/BottomNavbar";
 import { API_URL } from "@/lib/api";
-import { BATCHES_PER_MONTH } from "@/lib/costModel";
+import type { FinanceSnapshot } from "@/lib/finance";
 
 // ─── TYPES ───────────────────────────────────────────────────────────────────
-
-interface Product {
-  product_id: string;
-  name: string;
-  selling_price: number;
-  image_url: string | null;
-  mode?: "regular" | "dropship";
-  batch_size?: number;
-}
-
-interface Cost {
-  costs_id: string;
-  type: string;      // "tenaga" | "indirect"
-  behavior: string;  // "fixed" | "variable"
-  total_cost: number;
-}
-
-interface Production {
-  production_id: string;
-  total_cost: number;
-  units_produced: number;
-}
 
 interface ProductCVP {
   product_id: string;
@@ -42,6 +20,8 @@ interface ProductCVP {
   total_variable_cost: number;
   total_monthly_variable_cost: number;
   units_produced: number;
+  monthly_sales_revenue: number;
+  allocated_fixed_cost: number;
 
   // Single Product CVP
   variable_cost_per_unit: number;
@@ -55,6 +35,7 @@ interface ProductCVP {
 
   // Multiple Product CVP
   sales_mix_pct: number;
+  unit_mix_pct: number;
   weighted_cm: number;
   bep_units_multi: number;
 }
@@ -86,7 +67,7 @@ const calcMultiCVP = (products: ProductCVP[], totalFixedCost: number) => {
   const validProducts  = products.filter(p => p.units_produced > 0 && p.selling_price > 0);
   const total_units    = validProducts.reduce((s, p) => s + p.units_produced, 0);
   const total_vc       = validProducts.reduce((s, p) => s + p.total_variable_cost, 0);
-  const total_revenue  = validProducts.reduce((s, p) => s + p.selling_price * p.units_produced, 0);
+  const total_revenue  = validProducts.reduce((s, p) => s + p.monthly_sales_revenue, 0);
 
   // Weighted Average CM
   const wacm = total_units > 0
@@ -102,11 +83,12 @@ const calcMultiCVP = (products: ProductCVP[], totalFixedCost: number) => {
 
   // Per-product BEP & sales mix
   const enriched = products.map(p => {
-    const sales_mix_pct   = total_units > 0 ? (p.units_produced / total_units) * 100 : 0;
-    const weighted_cm     = p.cm_per_unit * (sales_mix_pct / 100);
-    const bep_units_multi = bep_total_units === Infinity ? Infinity : bep_total_units * (sales_mix_pct / 100);
-    // Recalculate net profit with shared fixed costs allocated by sales mix
-    const allocated_fixed = totalFixedCost * (sales_mix_pct / 100);
+    const sales_mix_pct   = total_revenue > 0 ? (p.monthly_sales_revenue / total_revenue) * 100 : 0;
+    const unit_mix_pct     = total_units > 0 ? (p.units_produced / total_units) * 100 : 0;
+    const weighted_cm     = p.cm_per_unit * (unit_mix_pct / 100);
+    const bep_units_multi = bep_total_units === Infinity ? Infinity : bep_total_units * (unit_mix_pct / 100);
+    // Fixed-cost allocation comes from the versioned backend calculation.
+    const allocated_fixed = p.allocated_fixed_cost;
     const net_profit_month = p.cm_per_unit * p.units_produced - allocated_fixed;
     const total_cost_per_unit = p.variable_cost_per_unit + (allocated_fixed / p.units_produced);
     const net_profit_margin_pct = p.selling_price > 0 ? ((p.selling_price - total_cost_per_unit) / p.selling_price) * 100 : 0;
@@ -114,6 +96,7 @@ const calcMultiCVP = (products: ProductCVP[], totalFixedCost: number) => {
     return { 
       ...p, 
       sales_mix_pct, 
+      unit_mix_pct,
       weighted_cm, 
       bep_units_multi,
       net_profit_month,
@@ -140,100 +123,56 @@ export default function AnalisisPage() {
   const router = useRouter();
   const [products, setProducts]       = useState<ProductCVP[]>([]);
   const [totalFixedCost, setTotalFixedCost] = useState<number>(0);
+  const [calculationVersion, setCalculationVersion] = useState<string | null>(null);
   const [loading,  setLoading]        = useState(true);
   const [selected, setSelected]       = useState<string | null>(null);
 
-  const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
-
   // ── FETCH ─────────────────────────────────────────────────────────────────
   useEffect(() => {
+    const token = localStorage.getItem("token");
+    if (!token) { router.push("/login"); return; }
     const fetchAll = async () => {
       try {
-        // Fetch all products first
-        const prodRes  = await fetch(`${API_URL}/products`, { headers: { Authorization: `Bearer ${token}` } });
-        const prodData = await prodRes.json();
-        const prods: Product[] = prodData.products || [];
-
-        if (prods.length === 0) { setProducts([]); setLoading(false); return; }
-
-        // STEP 1: Collect ALL fixed costs from ALL products (they should be shared)
-        let globalFixedCost = 0;
-        const productPromises = prods.map(async (p) => {
-          const [costsRes, prodsRes] = await Promise.all([
-            fetch(`${API_URL}/products/${p.product_id}/costs`,       { headers: { Authorization: `Bearer ${token}` } }),
-            fetch(`${API_URL}/products/${p.product_id}/productions`, { headers: { Authorization: `Bearer ${token}` } }),
-          ]);
-          const costsData = await costsRes.json();
-          const prodsData = await prodsRes.json();
-          const costs:       Cost[]       = costsData.costs       || [];
-          const productions: Production[] = prodsData.productions || [];
-
-          // Collect fixed costs from this product to add to global total
-          const fixedFromProduct = costs.filter(c => c.behavior === "fixed")
-            .reduce((s, c) => s + parseFloat(String(c.total_cost ?? 0)), 0);
-          globalFixedCost += fixedFromProduct;
-
-          return { p, costs, productions };
-        });
-
-        const productData = await Promise.all(productPromises);
-        
-        // STEP 2: Now calculate each product's VARIABLE costs only
-        const cvpArr: ProductCVP[] = productData.map(({ p, costs, productions }) => {
-          const unitsPerBatch = productions.length > 0
-            ? Math.max(...productions.map(pr => Number(pr.units_produced) || 0).filter(n => n > 0), 0) || 1
-            : Math.max(Number(p.batch_size) || 0, 1);
-          const units_produced = unitsPerBatch * BATCHES_PER_MONTH;
-
-          // Bahan = always variable
-          const bahan_total = productions.reduce((s, pr) => s + parseFloat(String(pr.total_cost ?? 0)), 0);
-
-          const tenaga_total   = costs.filter(c => c.type === "tenaga" && c.behavior === "variable").reduce((s, c) => s + parseFloat(String(c.total_cost ?? 0)), 0);
-          const overhead_total = costs.filter(c => c.type === "indirect" && c.behavior === "variable").reduce((s, c) => s + parseFloat(String(c.total_cost ?? 0)), 0);
-
-          // Only VARIABLE costs for this product
-          const monthlyBahanTotal = bahan_total * BATCHES_PER_MONTH;
-          const monthlyTenagaTotal = tenaga_total * BATCHES_PER_MONTH;
-          const monthlyOverheadTotal = overhead_total * BATCHES_PER_MONTH;
-          const total_variable_cost = monthlyBahanTotal + monthlyTenagaTotal + monthlyOverheadTotal;
-          const total_monthly_variable_cost = total_variable_cost;
-
-          const sp                   = parseFloat(String(p.selling_price));
-          const variable_cost_per_unit = units_produced > 0 ? total_variable_cost / units_produced : 0;
-          const cm_per_unit            = sp - variable_cost_per_unit;
-          const cm_ratio               = sp > 0 ? (cm_per_unit / sp) * 100 : 0;
-          const min_selling_price      = variable_cost_per_unit;  // Minimum to cover variable costs
-          
-          // Initial net profit margin (without fixed costs - will be recalculated later)
-          const net_profit_margin_pct = 0;
-          const net_profit_month = 0;
-          const total_cost_per_unit = variable_cost_per_unit;
-
+        const response = await fetch(`${API_URL}/finance/current`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+        if (!response.ok) throw new Error("Gagal mendapatkan analisis semasa.");
+        const result = await response.json() as { versionId: string; snapshot: FinanceSnapshot };
+        const snapshot = result.snapshot;
+        const cvpArr: ProductCVP[] = snapshot.products.map((p) => {
+          const monthlyBahanTotal = Number(p.monthlyMaterialCost) || 0;
+          const monthlyTenagaTotal = Number(p.monthlyLaborCost) || 0;
+          const monthlyOverheadTotal = Number(p.monthlyOverheadCost) || 0;
+          const totalVariableCost = Number(p.monthlyVariableCost) || 0;
+          const units = Number(p.unitsMonthly) || 0;
+          const variableCostPerUnit = Number(p.variableCostPerUnit) || 0;
+          const cmPerUnit = Number(p.contributionPerUnit) || 0;
           return {
-            product_id: p.product_id,
+            product_id: p.productId,
             name: p.name,
-            selling_price: sp,
+            selling_price: Number(p.sellingPrice) || 0,
             bahan_total: monthlyBahanTotal,
             tenaga_total: monthlyTenagaTotal,
             overhead_total: monthlyOverheadTotal,
-            total_variable_cost,
-            total_monthly_variable_cost,
-            units_produced,
-            variable_cost_per_unit,
-            total_cost_per_unit,
-            cm_per_unit,
-            cm_ratio,
-            net_profit_margin_pct,
-            bep_units_single: 0,  // Will be calculated in multi CVP
-            min_selling_price,
-            net_profit_month,
-            sales_mix_pct:   0,
-            weighted_cm:     0,
+            total_variable_cost: totalVariableCost,
+            total_monthly_variable_cost: totalVariableCost,
+            units_produced: units,
+            monthly_sales_revenue: Number(p.monthlySales) || 0,
+            allocated_fixed_cost: Number(p.allocatedFixedCost) || 0,
+            variable_cost_per_unit: variableCostPerUnit,
+            total_cost_per_unit: Number(p.totalCostPerUnit) || variableCostPerUnit,
+            cm_per_unit: cmPerUnit,
+            cm_ratio: Number(p.contributionRatioPct) || 0,
+            net_profit_margin_pct: Number(p.netProfitMarginPct) || 0,
+            bep_units_single: 0,
+            min_selling_price: variableCostPerUnit,
+            net_profit_month: Number(p.netProfitMonthly) || 0,
+            sales_mix_pct: 0,
+            unit_mix_pct: 0,
+            weighted_cm: 0,
             bep_units_multi: 0,
           };
         });
-
-        setTotalFixedCost(globalFixedCost);
+        setCalculationVersion(String(result.versionId));
+        setTotalFixedCost(Number(snapshot.totals?.fixedCosts) || 0);
         setProducts(cvpArr);
         if (cvpArr.length > 0) setSelected(cvpArr[0].product_id);
       } catch (err) {
@@ -243,7 +182,7 @@ export default function AnalisisPage() {
       }
     };
     fetchAll();
-  }, []);
+  }, [router]);
 
   // ── MULTI-PRODUCT CVP (with shared fixed costs) ──────────────────────────
   const multi    = calcMultiCVP(products, totalFixedCost);
@@ -258,28 +197,6 @@ export default function AnalisisPage() {
   const avgNetMargin   = enriched.length > 0
     ? enriched.reduce((s, p) => s + p.net_profit_margin_pct, 0) / enriched.length : 0;
   const maxMargin      = Math.max(...enriched.map(p => p.net_profit_margin_pct), 1);
-
-  // Pie chart for selected product
-  const pie = selectedProduct && selectedProduct.total_monthly_variable_cost > 0 ? (() => {
-    const total    = selectedProduct.total_monthly_variable_cost;
-    const segments = [
-      { label: "Bahan",   value: selectedProduct.bahan_total,   color: "#3b82f6" },
-      { label: "Tenaga",  value: selectedProduct.tenaga_total,  color: "#6366f1" },
-      { label: "Overhead",value: selectedProduct.overhead_total,color: "#f59e0b" },
-    ].filter(s => s.value > 0);
-    let cumulative = 0;
-    return segments.map(seg => {
-      const pct        = seg.value / total;
-      const startAngle = cumulative * 2 * Math.PI - Math.PI / 2;
-      cumulative      += pct;
-      const endAngle   = cumulative * 2 * Math.PI - Math.PI / 2;
-      const r = 62; const cx = 80; const cy = 80;
-      const x1 = cx + r * Math.cos(startAngle); const y1 = cy + r * Math.sin(startAngle);
-      const x2 = cx + r * Math.cos(endAngle);   const y2 = cy + r * Math.sin(endAngle);
-      const largeArc = pct > 0.5 ? 1 : 0;
-      return { ...seg, pct, path: `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2} Z` };
-    });
-  })() : [];
 
   if (loading) {
     return (
@@ -466,6 +383,10 @@ export default function AnalisisPage() {
                 ? `${enriched.length} produk · purata margin bersih ${avgNetMargin.toFixed(1)}%`
                 : "Semak margin dan pecahan kos produk anda"}
             </div>
+            <div style={{ display:"flex", alignItems:"center", gap:12, flexWrap:"wrap", marginTop:9 }}>
+              <span style={{ color:"rgba(255,255,255,.72)", fontSize:11 }}>Versi kiraan: {calculationVersion || "—"}</span>
+              <button onClick={() => router.push("/kos-dikongsi")} style={{ border:"1px solid rgba(255,255,255,.35)", borderRadius:8, padding:"6px 9px", background:"rgba(255,255,255,.12)", color:"white", fontSize:11, fontWeight:700, cursor:"pointer" }}>Urus kos dikongsi</button>
+            </div>
           </div>
         </div>
 
@@ -544,8 +465,8 @@ export default function AnalisisPage() {
 
                 {/* Sales mix table with SHARED fixed costs */}
                 <div className="an-multi-info">
-                  <div style={{ marginBottom:8, color:"#60a5fa", fontSize:10, fontWeight:700 }}>
-                    📌 Setiap produk dikenakan kos tetap mengikut nisbah jualan (sales mix)
+                    <div style={{ marginBottom:8, color:"#60a5fa", fontSize:10, fontWeight:700 }}>
+                    📌 Kos perniagaan diagih kepada semua produk; kos kumpulan hanya kepada ahli kumpulan
                   </div>
                   {enriched.map(p => (
                     <div key={p.product_id} style={{ display:"flex", justifyContent:"space-between", marginBottom:4, flexWrap:"wrap", gap:4 }}>
@@ -558,7 +479,7 @@ export default function AnalisisPage() {
                     </div>
                   ))}
                   <div style={{ marginTop:8, paddingTop:6, borderTop:"1px solid rgba(255,255,255,0.1)", fontSize:10, color:"#94a3b8" }}>
-                    💡 Kos Tetap (RM {multi.totalFixedCost.toFixed(0)}) dikongsi dan diagihkan mengikut peratus jualan setiap produk
+                    💡 Setiap kumpulan kos dikira mengikut hasil jualan ahli kumpulan. Versi {calculationVersion || "—"}.
                   </div>
                 </div>
               </div>
@@ -729,9 +650,8 @@ export default function AnalisisPage() {
 
                       {/* SECTION: Fixed Cost Allocation Note */}
                       <div style={{ background:"#eff6ff", borderRadius:12, padding:"10px 12px", marginBottom:14, fontSize:11, color:"#1d4ed8", lineHeight:1.5 }}>
-                        <strong>Nota Kos Tetap:</strong> Jumlah kos tetap RM {multi.totalFixedCost.toFixed(0)} dikongsi dengan semua produk.
-                        Untuk produk <strong>{selectedProduct.name}</strong>, bahagian kos tetap = RM {((multi.totalFixedCost * (selectedProduct.sales_mix_pct / 100))).toFixed(2)} 
-                        (ikut nisbah jualan {selectedProduct.sales_mix_pct.toFixed(1)}%).
+                        <strong>Nota Kos Tetap:</strong> Jumlah kos tetap perniagaan dan kumpulan ialah RM {multi.totalFixedCost.toFixed(2)} sebulan.
+                        Bahagian sebenar <strong>{selectedProduct.name}</strong> ialah RM {selectedProduct.allocated_fixed_cost.toFixed(2)}, termasuk agihan kos perniagaan dan kumpulan yang disertainya.
                       </div>
 
                       {/* SECTION: Margin & CM */}
@@ -778,14 +698,14 @@ export default function AnalisisPage() {
                         <div className="an-kpi blue">
                           <div className="an-kpi-label">Weighted CM</div>
                           <div className="an-kpi-val">RM {selectedProduct.weighted_cm.toFixed(2)}</div>
-                          <div className="an-kpi-sub">CM/unit × sales mix%</div>
+                          <div className="an-kpi-sub">CM/unit × campuran unit {selectedProduct.unit_mix_pct.toFixed(1)}%</div>
                         </div>
                         <div className="an-kpi purple">
                           <div className="an-kpi-label">BEP Bulanan (Pelbagai Produk)</div>
                           <div className="an-kpi-val">
                             {selectedProduct.bep_units_multi === Infinity ? "∞" : Math.ceil(selectedProduct.bep_units_multi)} unit
                           </div>
-                          <div className="an-kpi-sub">BEP total × sales mix%</div>
+                          <div className="an-kpi-sub">BEP total × campuran unit {selectedProduct.unit_mix_pct.toFixed(1)}%</div>
                         </div>
                         <div className="an-kpi slate">
                           <div className="an-kpi-label">Harga Minimum Jual</div>
@@ -831,8 +751,8 @@ export default function AnalisisPage() {
                           </div>
                           <div className="an-bep-kpi">
                             <div className="an-bep-kpi-label">Kos Tetap Diagih / Bulan</div>
-                            <div className="an-bep-kpi-val" style={{ fontSize:13 }}>RM {((multi.totalFixedCost * (selectedProduct.sales_mix_pct / 100))).toFixed(2)}</div>
-                            <div className="an-bep-kpi-sub">ikut nisbah {selectedProduct.sales_mix_pct.toFixed(1)}%</div>
+                        <div className="an-bep-kpi-val" style={{ fontSize:13 }}>RM {selectedProduct.allocated_fixed_cost.toFixed(2)}</div>
+                            <div className="an-bep-kpi-sub">kos perniagaan dan bahagian kumpulan</div>
                           </div>
                         </div>
 
@@ -901,7 +821,7 @@ export default function AnalisisPage() {
                         </div>
                         <div className="an-cost-row">
                           <span className="an-cost-label" style={{ fontWeight:600 }}>Kos Tetap Diagih Sebulan</span>
-                          <span className="an-cost-val" style={{ color:"#dc2626" }}>RM {((multi.totalFixedCost * (selectedProduct.sales_mix_pct / 100))).toFixed(2)}</span>
+                          <span className="an-cost-val" style={{ color:"#dc2626" }}>RM {selectedProduct.allocated_fixed_cost.toFixed(2)}</span>
                         </div>
                         <div className="an-cost-divider" />
                         <div className="an-cost-total-row">
@@ -909,7 +829,7 @@ export default function AnalisisPage() {
                           <span className="an-cost-total-val">RM {selectedProduct.min_selling_price.toFixed(2)} / unit</span>
                         </div>
                         <div style={{ marginTop:8, fontSize:10, color:"#64748b", textAlign:"center" }}>
-                          Untuk untung, harga jual RM {selectedProduct.min_selling_price.toFixed(2)} + (RM {((multi.totalFixedCost * (selectedProduct.sales_mix_pct / 100)) / selectedProduct.units_produced).toFixed(2)} kos tetap/unit)
+                          Untuk untung, harga jual RM {selectedProduct.min_selling_price.toFixed(2)} + (RM {(selectedProduct.allocated_fixed_cost / selectedProduct.units_produced).toFixed(2)} kos tetap/unit)
                         </div>
                       </div>
 

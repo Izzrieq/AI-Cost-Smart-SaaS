@@ -16,6 +16,19 @@ type ChatCompletionResponse = {
   error?: { message?: string };
 };
 
+const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || process.env.API_URL || "http://localhost:8080";
+
+async function postToBackend(path: string, token: string, body: Record<string, unknown>) {
+  const response = await fetch(`${BACKEND_URL}${path}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  const data = await response.json().catch(() => ({}));
+  return { response, data };
+}
+
 function asProviderFailure(message: string, status?: number): ProviderFailure {
   const error = new Error(message) as ProviderFailure;
   error.status = status;
@@ -106,7 +119,9 @@ function createReplyStream(reply: string): ReadableStream<Uint8Array> {
 
 export async function POST(req: Request) {
   try {
-    const { prompt, stats, products } = await req.json();
+    const { prompt, stats, products, financeSnapshot, requestId } = await req.json();
+    const authorization = req.headers.get("authorization") || "";
+    const authToken = authorization.match(/^Bearer\s+(.+)$/i)?.[1];
     if (typeof prompt !== "string" || !prompt.trim()) {
       return NextResponse.json(
         { reply: "Sila masukkan soalan anda.", success: false },
@@ -114,15 +129,33 @@ export async function POST(req: Request) {
       );
     }
 
+    if (typeof requestId !== "string" || !authToken) {
+      return NextResponse.json(
+        { reply: "Sesi pengiraan CostSmart tidak tersedia. Muat semula dashboard dan cuba lagi.", success: false },
+        { status: 400 },
+      );
+    }
+
     const systemPrompt = `Anda adalah AI perniagaan untuk platform CostSmart.
 
-Berikan cadangan yang spesifik, boleh dilakukan, dan berdasarkan data yang diberikan. Gunakan Bahasa Melayu jika pengguna menggunakan Bahasa Melayu, atau English jika pengguna menggunakan English. Kekalkan nada profesional dan jangan mendakwa sebagai penasihat kewangan profesional.`;
+Berikan jawapan yang spesifik, boleh dilakukan, dan berdasarkan data yang diberikan. Gunakan Bahasa Melayu jika pengguna menggunakan Bahasa Melayu, atau English jika pengguna menggunakan English. Kekalkan nada profesional dan jangan mendakwa sebagai penasihat kewangan profesional.
+
+Peraturan angka wajib:
+- Petik angka kewangan tepat daripada snapshot sahaja; jangan mereka angka atau mengira semula angka yang sudah tersedia.
+- Dalam setiap produk, allocatedFixedCost dan allocatedFixedCostMonthly ialah JUMLAH KOS TETAP BULANAN produk, bukan kos seunit.
+- allocatedFixedCostPerUnit ialah kos tetap diagih bagi satu unit sebulan.
+- totalCostPerUnit sudah merangkumi variableCostPerUnit dan kos tetap diagih seunit.
+- Nyatakan tempoh (sebulan atau seunit) bersama setiap amaun kos. Jika soalan meminta kos seunit, jangan gunakan angka bulanan.
+- Paparkan amaun RM dengan dua tempat perpuluhan, kecuali pengguna meminta lebih terperinci.`;
 
     const userPrompt = `Statistik perniagaan:
 - Jumlah produk: ${stats?.totalProducts || 0}
 - Margin purata: ${stats?.marginPurata || 0}%
 - Jumlah kos: RM ${stats?.totalKos || 0}
 - Produk terkini: ${JSON.stringify(products || [])}
+
+Snapshot pengiraan CostSmart yang disimpan:
+${JSON.stringify(financeSnapshot || {})}
 
 Soalan pengguna: ${prompt.trim()}`;
 
@@ -175,12 +208,34 @@ Soalan pengguna: ${prompt.trim()}`;
       if (geminiPaymentExhausted && attempt.name.startsWith("Gemini")) continue;
 
       try {
+        const recorded = await postToBackend("/finance/ai/record-call", authToken, { requestId });
+        if (!recorded.response.ok) {
+          return NextResponse.json(
+            { reply: recorded.data.message || "Permintaan AI tidak lagi aktif.", success: false },
+            { status: recorded.response.status },
+          );
+        }
         const reply = await attempt.run();
         console.info(`CostSmart AI answered with ${attempt.name}`);
+        const checked = await postToBackend("/finance/ai/complete", authToken, { requestId, answer: reply });
+        if (!checked.response.ok) {
+          return NextResponse.json(
+            { reply: checked.data.message || "CostSmart tidak dapat mengesahkan data untuk jawapan ini.", success: false },
+            { status: checked.response.status },
+          );
+        }
+        if (checked.data.status !== "approved" || !checked.data.answer) {
+          return NextResponse.json(
+            { reply: "Data kos berubah semasa jawapan disediakan. Jawapan lama ditahan. Muat semula dashboard dan tanya semula untuk angka terkini.", success: false, code: "stale_answer", requestId },
+            { status: 409 },
+          );
+        }
         return new Response(createReplyStream(reply), {
           headers: {
             "Content-Type": "application/x-ndjson; charset=utf-8",
             "Cache-Control": "no-store",
+            "X-CostSmart-Request": requestId,
+            "X-CostSmart-Version": checked.data.approvedVersionId,
           },
         });
       } catch (cause) {
@@ -203,6 +258,7 @@ Soalan pengguna: ${prompt.trim()}`;
     }
 
     if (attempts.length === 0) {
+      await postToBackend("/finance/ai/fail", authToken, { requestId, reason: "Tiada penyedia AI dikonfigurasi." }).catch(() => undefined);
       return NextResponse.json(
         { reply: "Tiada penyedia AI dikonfigurasi. Sila tambah API key AI pada environment server.", success: false },
         { status: 503 },
@@ -210,6 +266,7 @@ Soalan pengguna: ${prompt.trim()}`;
     }
 
     if (geminiPaymentExhausted) {
+      await postToBackend("/finance/ai/fail", authToken, { requestId, reason: "Kredit Gemini telah habis dan penyedia sandaran tidak tersedia." }).catch(() => undefined);
       const backupsConfigured = Boolean(
         process.env.GROQ_API_KEY || process.env.OPENROUTER_API_KEY,
       );
@@ -220,6 +277,7 @@ Soalan pengguna: ${prompt.trim()}`;
     }
 
     const status = allAttemptsQuotaLimited ? 429 : lastError?.status === 503 ? 503 : 502;
+    await postToBackend("/finance/ai/fail", authToken, { requestId, reason: "Semua penyedia AI tidak tersedia." }).catch(() => undefined);
     const reply = allAttemptsQuotaLimited
       ? "Had penggunaan AI percuma buat masa ini telah dicapai pada semua penyedia. Sila cuba lagi kemudian."
       : "Maaf, semua penyedia AI sedang tidak tersedia. Sila cuba sebentar lagi.";

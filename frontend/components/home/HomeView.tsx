@@ -30,6 +30,7 @@ interface HomeStats {
   marginPurata: number;
   totalProducts: number;
   latestProducts: { name: string; selling_price: number; margin_percentage: number }[];
+  calculationVersionId?: string;
 }
 
 type HomeViewProps = {
@@ -41,6 +42,7 @@ type HomeViewProps = {
   setAiPrompt: (val: string) => void;
   aiResponse: string;
   aiLoading: boolean;
+  aiExchange: { question: string; answer: string; savedAt: string } | null;
   getFirstName: () => string;
   formatRM: (val: number) => string;
   quote: string;
@@ -49,7 +51,7 @@ type HomeViewProps = {
   marginVal: number;
   marginPercent: number;
   askAI: (question: string) => Promise<void>;
-  router: any;
+  router: { push: (href: string) => void };
 };
 
 const suggestedQuestions = [
@@ -68,6 +70,7 @@ export default function HomeView({
   setAiPrompt,
   aiResponse,
   aiLoading,
+  aiExchange,
   getFirstName,
   formatRM,
   quote,
@@ -137,7 +140,7 @@ export default function HomeView({
           <div className="hp-hero-stat-label">Margin Purata</div>
           {hasProducts ? (
             <>
-              <div className="hp-hero-stat-value blue">{marginVal}%</div>
+              <div className="hp-hero-stat-value blue">{marginVal.toFixed(1)}%</div>
               <div className="hp-hero-stat-badge" style={{ background: marginStatus.bg, color: marginStatus.text }}>
                 {marginStatus.label}
               </div>
@@ -164,7 +167,7 @@ export default function HomeView({
                 <div>
                   <div className="hp-card-label">Margin Purata</div>
                   {hasProducts ? (
-                    <div className="hp-card-value">{marginVal}%</div>
+                    <div className="hp-card-value">{marginVal.toFixed(1)}%</div>
                   ) : (
                     <div className="hp-card-empty">Tiada rekod</div>
                   )}
@@ -250,7 +253,15 @@ export default function HomeView({
                   <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 1 }}>
                     Tanya apa-apa tentang perniagaan anda
                   </div>
+                  {stats?.calculationVersionId && <div style={{ fontSize: 10, color: "#64748b", marginTop: 3 }}>Dashboard kiraan V{stats.calculationVersionId}</div>}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => router.push("/kos-dikongsi")}
+                  style={{ marginLeft: "auto", border: "1px solid #bfdbfe", borderRadius: 8, padding: "7px 9px", background: "#eff6ff", color: "#1d4ed8", fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+                >
+                  Kos dikongsi
+                </button>
                 <div className="hp-ai-badge">Beta</div>
               </div>
 
@@ -302,6 +313,12 @@ export default function HomeView({
 
               {aiResponse && !aiLoading && (
                 <div className="hp-ai-response">
+                  {aiExchange?.question && (
+                    <div className="hp-ai-question">
+                      <span>Soalan terakhir</span>
+                      <p>{aiExchange.question}</p>
+                    </div>
+                  )}
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm]}
                     components={{

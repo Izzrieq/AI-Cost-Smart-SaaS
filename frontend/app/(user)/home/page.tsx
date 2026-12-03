@@ -15,6 +15,7 @@ export default function HomePage() {
     setAiPrompt,
     aiResponse,
     aiLoading,
+    aiExchange,
     getFirstName,
     formatRM,
     quote,
@@ -36,6 +37,7 @@ export default function HomePage() {
       setAiPrompt={setAiPrompt}
       aiResponse={aiResponse}
       aiLoading={aiLoading}
+      aiExchange={aiExchange}
       getFirstName={getFirstName}
       formatRM={formatRM}
       quote={quote}

@@ -5,6 +5,7 @@ const cors = require("cors");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const pool = require("./config/db");
+const sharedCostsRouter = require("./routes/sharedCosts");
 const admin = require("./config/firebaseAdmin");
 const PORT = process.env.PORT || 8080;
 
@@ -194,6 +195,8 @@ const recalcMargin = async (product_id) => {
     console.error("RECALC MARGIN ERROR:", err);
   }
 };
+
+app.use("/finance", sharedCostsRouter({ pool, authenticateToken, getBusinessId }));
 
 // ============================================================
 // ─── USER AUTH ENDPOINTS ──────────────────────────────────────
@@ -1138,19 +1141,36 @@ app.put("/products/:product_id", authenticateToken, async (req, res) => {
 
 // ─── Delete Product ───────────────────────────────────────────
 app.delete("/products/:product_id", authenticateToken, async (req, res) => {
+  const client = await pool.connect();
   try {
     const { product_id } = req.params;
-    await pool.query("DELETE FROM productions WHERE product_id = $1", [
+    const business_id = await getBusinessId(req, res);
+    if (!business_id) return;
+    await client.query("BEGIN");
+    const ownedProduct = await client.query(
+      "SELECT product_id FROM products WHERE product_id=$1 AND business_id=$2 FOR UPDATE",
+      [product_id,business_id],
+    );
+    if (!ownedProduct.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ message: "Produk tidak dijumpai." });
+    }
+    await client.query("DELETE FROM shared_cost_group_products WHERE product_id = $1", [product_id]);
+    await client.query("DELETE FROM productions WHERE product_id = $1", [
       product_id,
     ]);
-    await pool.query("DELETE FROM costs WHERE product_id = $1", [product_id]);
-    await pool.query("DELETE FROM products WHERE product_id = $1", [
+    await client.query("DELETE FROM costs WHERE product_id = $1", [product_id]);
+    await client.query("DELETE FROM products WHERE product_id = $1", [
       product_id,
     ]);
+    await client.query("COMMIT");
     res.json({ message: "Produk berjaya dipadam." });
   } catch (err) {
+    await client.query("ROLLBACK");
     console.error("DELETE PRODUCT ERROR:", err);
     res.status(500).json({ message: "Server error." });
+  } finally {
+    client.release();
   }
 });
 
@@ -2602,6 +2622,13 @@ app.get("/", (req, res) => {
 // ============================================================
 // ─── START SERVER ─────────────────────────────────────────────
 // ============================================================
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server running on port ${PORT}`);
-});
+sharedCostsRouter.initializeSharedCosts(pool)
+  .then(() => {
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(`Server running on port ${PORT}`);
+    });
+  })
+  .catch((error) => {
+    console.error("DATABASE INITIALIZATION ERROR:", error);
+    process.exit(1);
+  });

@@ -475,6 +475,26 @@
   border-bottom-left-radius: 18px;
   border-bottom-right-radius: 18px;
 }
+.hp-ai-question {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-left: 3px solid #60a5fa;
+  border-radius: 8px;
+  background: #eff6ff;
+}
+.hp-ai-question span {
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.hp-ai-question p {
+  margin: 4px 0 0;
+  color: #1e3a8a;
+  font-size: 13px;
+  line-height: 1.5;
+}
 .hp-ai-response-text {
   font-size: 13px;
   color: #1e293b;
